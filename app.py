@@ -1,4 +1,5 @@
 import os
+import time
 from datetime import datetime, timezone, timedelta
 import pandas as pd
 import numpy as np
@@ -8,7 +9,7 @@ import streamlit as st
 
 st.set_page_config(page_title="V2 Manual Trade Desk", layout="wide", initial_sidebar_state="collapsed")
 
-# ---------- Styling (Same Layout, Better Colors) ----------
+# ---------- Styling ----------
 st.markdown("""
 <style>
     .stApp { background-color: #0e1117; color: #f0f2f6; }
@@ -30,6 +31,17 @@ st.markdown("""
         font-size: 0.9rem;
         margin-bottom: 12px;
     }
+    .ticker-pill {
+        display: inline-block;
+        padding: 6px 10px;
+        margin: 0 6px 6px 0;
+        border-radius: 8px;
+        background: #161b22;
+        border: 1px solid #262d3a;
+        font-size: 0.82rem;
+    }
+    .up { color: #00e68a; font-weight: 700; }
+    .down { color: #ff6b6b; font-weight: 700; }
     div.stButton > button[kind="primary"] {
         background-color: #b91c1c;
         border-color: #ef4444;
@@ -54,17 +66,22 @@ PAIRS = {
 
 LOG_FILE = "v2_trade_logs.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
+EMPTY_LOGS = pd.DataFrame(columns=["settled_utc", "pair", "tf", "bias", "score", "price", "result"])
 
 # ---------- Session State ----------
 if "queue" not in st.session_state:
     st.session_state.queue = []
+if "confirm_reset" not in st.session_state:
+    st.session_state.confirm_reset = False
 if "logs" not in st.session_state:
     if os.path.exists(LOG_FILE):
-        st.session_state.logs = pd.read_csv(LOG_FILE)
+        try:
+            loaded = pd.read_csv(LOG_FILE)
+            st.session_state.logs = loaded if not loaded.empty else EMPTY_LOGS.copy()
+        except Exception:
+            st.session_state.logs = EMPTY_LOGS.copy()
     else:
-        st.session_state.logs = pd.DataFrame(
-            columns=["settled_utc", "pair", "tf", "bias", "score", "price", "result"]
-        )
+        st.session_state.logs = EMPTY_LOGS.copy()
 
 # ---------- Indicators & Strategy Logic ----------
 def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
@@ -93,7 +110,7 @@ def calc_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ATR"] = tr.rolling(14).mean()
     return df
 
-@st.cache_data(ttl=25, show_spinner=False)
+@st.cache_data(ttl=12, show_spinner=False)
 def fetch_candles(ticker: str, interval: str) -> pd.DataFrame:
     period = "2d" if interval == "1m" else "5d" if interval == "5m" else "1mo"
     df = yf.download(ticker, period=period, interval=interval, progress=False, auto_adjust=False)
@@ -114,7 +131,6 @@ def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
     bull = 50
     bear = 50
 
-    # 1. EMA Trend Alignment
     if last["EMA9"] > last["EMA21"] > last["EMA50"]:
         bull += 18
         notes.append("EMA 9>21>50 Bullish")
@@ -122,7 +138,6 @@ def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
         bear += 18
         notes.append("EMA 9<21<50 Bearish")
 
-    # 2. MACD Momentum
     if last["MACD_HIST"] > 0 and last["MACD_HIST"] > prev["MACD_HIST"]:
         bull += 14
         notes.append("MACD Expanding Up")
@@ -130,7 +145,6 @@ def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
         bear += 14
         notes.append("MACD Expanding Down")
 
-    # 3. RSI Zone (Avoid overbought/oversold traps)
     rsi = float(last["RSI"])
     if 52 <= rsi <= 68:
         bull += 12
@@ -143,7 +157,6 @@ def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
         bull += 6
         notes.append("RSI Oversold")
 
-    # 4. Candle Confirmation + Volatility Filter
     body = abs(last["Close"] - last["Open"])
     atr = float(last["ATR"]) if not np.isnan(last["ATR"]) else 0.0
     if atr > 0 and body < atr * 0.20:
@@ -162,12 +175,15 @@ def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
 def save_logs():
     st.session_state.logs.to_csv(LOG_FILE, index=False)
 
-# ---------- Header (Same V2 Layout) ----------
+def fmt_price(pair: str, val: float) -> str:
+    return f"{val:.3f}" if "JPY" in pair else f"{val:.5f}"
+
+# ---------- Header ----------
 st.markdown("## V2 Manual Trade Desk")
-st.caption("8 Real Non-OTC Pairs | MTF Trend Filter | Auto-Queue on valid CALL/PUT | Daily CSV Backup")
+st.caption("Fresh Start | 8 Real Non-OTC Pairs | Live Price & Up/Down Strip | MTF Trend Filter")
 
 # ---------- Top Controls ----------
-c1, c2, c3, c4 = st.columns([2, 1.2, 1.2, 1.2])
+c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
 with c1:
     pair = st.selectbox("Pair (Non-OTC)", list(PAIRS.keys()), index=0)
 with c2:
@@ -175,10 +191,29 @@ with c2:
 with c3:
     min_score = st.selectbox("Min Score", [72, 78, 84, 90], index=2)
 with c4:
+    auto_live = st.toggle("Live Auto", value=True)
+with c5:
     st.write("")
     if st.button("Refresh", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
+
+# ---------- Live Up/Down Strip (All 8 Pairs) ----------
+strip_items = []
+for p_name, p_ticker in PAIRS.items():
+    p_df = fetch_candles(p_ticker, tf)
+    if not p_df.empty and len(p_df) >= 2:
+        cur_p = float(p_df["Close"].iloc[-1])
+        prev_p = float(p_df["Close"].iloc[-2])
+        chg_pct = ((cur_p - prev_p) / prev_p) * 100 if prev_p else 0.0
+        arrow = "▲" if chg_pct >= 0 else "▼"
+        cls = "up" if chg_pct >= 0 else "down"
+        strip_items.append(
+            f'<span class="ticker-pill"><b>{p_name}</b> {fmt_price(p_name, cur_p)} '
+            f'<span class="{cls}">{arrow} {chg_pct:+.2f}%</span></span>'
+        )
+if strip_items:
+    st.markdown("<div>" + "".join(strip_items) + "</div>", unsafe_allow_html=True)
 
 # ---------- Strategy Guards ----------
 g1, g2 = st.columns([1.2, 2.8])
@@ -194,12 +229,11 @@ with g2:
 if tf == "1m":
     st.warning("⚠️ `1m` active hai — wick/spread spikes zyada hote hain. `5m` ya `15m` safer hai.")
 
-# Consecutive Loss Guard
 logs_df = st.session_state.logs
 if len(logs_df) >= 2 and list(logs_df["result"].tail(2)) == ["LOSS", "LOSS"]:
     st.error("🛑 **2 Consecutive LOSS!** Rule ke hisab se abhi session pause karke CSV backup download karo.")
 
-# ---------- Fetch Data & Evaluate ----------
+# ---------- Fetch Selected Pair & Evaluate ----------
 ticker = PAIRS[pair]
 df = fetch_candles(ticker, tf)
 
@@ -209,9 +243,11 @@ if df.empty:
 
 raw_bias, score, notes = score_signal(df)
 last_price = float(df["Close"].iloc[-1])
+prev_price = float(df["Close"].iloc[-2]) if len(df) >= 2 else last_price
+price_diff = last_price - prev_price
+price_pct = (price_diff / prev_price * 100) if prev_price else 0.0
 last_rsi = float(df["RSI"].iloc[-1])
 
-# Higher-TF 15m Alignment Filter
 mtf_note = "Off"
 mtf_aligned = True
 if use_mtf and tf != "15m":
@@ -228,7 +264,7 @@ final_bias = raw_bias if (score >= min_score and mtf_aligned) else "WAIT"
 now_utc = datetime.now(timezone.utc)
 now_ist = now_utc.astimezone(IST)
 
-# ---------- KPI Row ----------
+# ---------- KPI Row (Live Changing Price + Up/Down Delta) ----------
 k1, k2, k3, k4 = st.columns(4)
 card_cls = "call-card" if final_bias == "CALL" else "put-card" if final_bias == "PUT" else "wait-card"
 with k1:
@@ -238,9 +274,13 @@ with k1:
         unsafe_allow_html=True,
     )
 with k2:
-    st.metric("Enter Time (IST)", now_ist.strftime("%I:%M %p IST"))
+    st.metric("Enter Time (IST)", now_ist.strftime("%I:%M:%S %p IST"))
 with k3:
-    st.metric("Live Price", f"{last_price:.5f}" if "JPY" not in pair else f"{last_price:.3f}")
+    st.metric(
+        "Live Price",
+        fmt_price(pair, last_price),
+        delta=f"{price_diff:+.5f} ({price_pct:+.2f}%)" if "JPY" not in pair else f"{price_diff:+.3f} ({price_pct:+.2f}%)",
+    )
 with k4:
     st.metric("RSI (14)", f"{last_rsi:.2f}")
 
@@ -288,7 +328,7 @@ fig.update_layout(
 )
 st.plotly_chart(fig, use_container_width=True)
 
-# ---------- Active Queue (WIN / LOSS / DROP) ----------
+# ---------- Active Queue ----------
 if st.session_state.queue:
     st.markdown("### Active Trade Queue")
     for idx, item in enumerate(list(st.session_state.queue)):
@@ -318,7 +358,7 @@ if st.session_state.queue:
             st.session_state.queue.pop(idx)
             st.rerun()
 
-# ---------- Trade Logs & Backup ----------
+# ---------- Trade Logs & Fresh Reset ----------
 st.markdown("### Trade Logs & Backup")
 logs_df = st.session_state.logs
 wins = int((logs_df["result"] == "WIN").sum()) if not logs_df.empty else 0
@@ -333,5 +373,31 @@ m3.metric("Win Rate", f"{win_rate:.1f}%")
 
 if not logs_df.empty:
     st.dataframe(logs_df.tail(25), use_container_width=True)
+
+b1, b2 = st.columns([1.5, 1])
+with b1:
     csv_bytes = logs_df.to_csv(index=False).encode("utf-8")
     st.download_button("Download Daily CSV", data=csv_bytes, file_name="v2_trade_logs.csv", mime="text/csv")
+with b2:
+    if not st.session_state.confirm_reset:
+        if st.button("Delete All Win/Loss (Fresh Start)", use_container_width=True):
+            st.session_state.confirm_reset = True
+            st.rerun()
+    else:
+        r1, r2 = st.columns(2)
+        if r1.button("Confirm Delete", type="primary", use_container_width=True):
+            st.session_state.logs = EMPTY_LOGS.copy()
+            st.session_state.queue = []
+            if os.path.exists(LOG_FILE):
+                os.remove(LOG_FILE)
+            st.session_state.confirm_reset = False
+            st.rerun()
+        if r2.button("Cancel", use_container_width=True):
+            st.session_state.confirm_reset = False
+            st.rerun()
+
+# ---------- Live Auto-Refresh Loop ----------
+if auto_live and not st.session_state.queue:
+    time.sleep(20)
+    st.cache_data.clear()
+    st.rerun()
