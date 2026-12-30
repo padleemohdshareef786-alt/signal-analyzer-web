@@ -6,6 +6,7 @@ import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
 
 st.set_page_config(page_title="V2 Manual Trade Desk", layout="wide", initial_sidebar_state="collapsed")
 
@@ -23,6 +24,15 @@ st.markdown("""
     .call-card { background: rgba(0, 200, 117, 0.14); color: #00e68a; border-color: #00c875; }
     .put-card  { background: rgba(255, 75, 75, 0.14);  color: #ff6b6b; border-color: #ff4b4b; }
     .wait-card { background: rgba(255, 193, 7, 0.12);  color: #ffd166; border-color: #f4a261; }
+    .alert-banner {
+        padding: 12px 16px;
+        border-radius: 10px;
+        font-weight: 700;
+        margin: 8px 0 12px 0;
+        border: 1px solid rgba(255,255,255,0.14);
+    }
+    .call-banner { background: rgba(0, 200, 117, 0.18); color: #00f59b; border-color: #00c875; }
+    .put-banner  { background: rgba(255, 75, 75, 0.18);  color: #ff7b7b; border-color: #ff4b4b; }
     .rule-box {
         background: #161b22;
         border-left: 4px solid #38bdf8;
@@ -78,6 +88,10 @@ if "scan_results" not in st.session_state:
     st.session_state.scan_results = None
 if "selected_pair" not in st.session_state:
     st.session_state.selected_pair = "EUR/USD"
+if "last_alert_key" not in st.session_state:
+    st.session_state.last_alert_key = ""
+if "active_popup_banner" not in st.session_state:
+    st.session_state.active_popup_banner = None
 if "logs" not in st.session_state:
     if os.path.exists(LOG_FILE):
         try:
@@ -215,6 +229,44 @@ def evaluate_pair(p_name: str, tf_val: str, min_sc: int, use_mtf_flag: bool) -> 
         "mtf_note": mtf_note,
     }
 
+def play_sound_beep():
+    components.html(
+        """
+        <script>
+        try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            const ctx = new AudioCtx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.value = 920;
+            gain.gain.value = 0.09;
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            setTimeout(() => { osc.stop(); ctx.close(); }, 240);
+        } catch (e) {}
+        </script>
+        """,
+        height=0,
+    )
+
+def trigger_signal_popup(pair_name: str, bias: str, score: int, tf_val: str, price_str: str, sound_enabled: bool):
+    if bias not in ("CALL", "PUT"):
+        return
+    alert_key = f"{pair_name}|{bias}|{tf_val}|{score}"
+    icon = "🟢" if bias == "CALL" else "🔴"
+    banner_cls = "call-banner" if bias == "CALL" else "put-banner"
+    st.session_state.active_popup_banner = {
+        "cls": banner_cls,
+        "text": f"{icon} SIGNAL ALERT: {pair_name} ({tf_val}) → {bias} ({score}%) @ {price_str}",
+    }
+    if st.session_state.last_alert_key != alert_key:
+        st.session_state.last_alert_key = alert_key
+        st.toast(f"{icon} {pair_name} ({tf_val}) → {bias} ({score}%) @ {price_str}", icon="🚨")
+        if sound_enabled:
+            play_sound_beep()
+
 def save_logs():
     st.session_state.logs.to_csv(LOG_FILE, index=False)
 
@@ -223,7 +275,7 @@ def fmt_price(pair: str, val: float) -> str:
 
 # ---------- Header ----------
 st.markdown("## V2 Manual Trade Desk")
-st.caption("Manual + ALL Scanner | 8 Real Non-OTC Pairs | Live Price & Up/Down Strip | MTF Trend Filter")
+st.caption("Manual + ALL Scanner | Toast Pop-up + Sound Beep | 8 Real Non-OTC Pairs | MTF Trend Filter")
 
 # ---------- Top Controls ----------
 default_mode_idx = 0 if st.session_state.selected_pair == "ALL (Scanner)" else PAIR_OPTIONS.index(st.session_state.selected_pair)
@@ -261,16 +313,30 @@ for p_name, p_ticker in PAIRS.items():
 if strip_items:
     st.markdown("<div>" + "".join(strip_items) + "</div>", unsafe_allow_html=True)
 
-# ---------- Strategy Guards ----------
-g1, g2 = st.columns([1.2, 2.8])
+# ---------- Strategy Guards + Pop-up Sound Toggle ----------
+g1, g2, g3 = st.columns([1.2, 1.0, 2.2])
 with g1:
     use_mtf = st.checkbox("15m Trend Filter (Recommended)", value=True)
 with g2:
+    sound_alert = st.checkbox("Sound Beep", value=True)
+with g3:
     st.markdown(
         '<div class="rule-box">📌 <b>Rules:</b> Non-OTC pair hi lo • 1 slot = 1 trade • '
         '2 consecutive LOSS par stop • Max 4–6 trades/session.</div>',
         unsafe_allow_html=True,
     )
+
+# Active Top Alert Banner (Step 1)
+if st.session_state.active_popup_banner:
+    b_info = st.session_state.active_popup_banner
+    pb1, pb2 = st.columns([6, 1])
+    with pb1:
+        st.markdown(f'<div class="alert-banner {b_info["cls"]}">{b_info["text"]}</div>', unsafe_allow_html=True)
+    with pb2:
+        st.write("")
+        if st.button("Clear", use_container_width=True):
+            st.session_state.active_popup_banner = None
+            st.rerun()
 
 if tf == "1m":
     st.warning("⚠️ `1m` active hai — wick/spread spikes zyada hote hain. `5m` ya `15m` safer hai.")
@@ -285,6 +351,7 @@ now_ist = now_utc.astimezone(IST)
 # ---------- Scanner Helper ----------
 def run_all_scan():
     rows = []
+    best_valid = None
     for p_name in PAIRS:
         ev = evaluate_pair(p_name, tf, min_score, use_mtf)
         if not ev:
@@ -298,12 +365,26 @@ def run_all_scan():
             "15m": ev["mtf_note"],
             "Action": ev["final_bias"],
         })
+        if ev["final_bias"] in ("CALL", "PUT"):
+            if best_valid is None or ev["score"] > best_valid["score"]:
+                best_valid = ev
+
     if rows:
         df_scan = pd.DataFrame(rows)
         action_rank = {"CALL": 0, "PUT": 1, "WAIT": 2}
         df_scan["_r"] = df_scan["Action"].map(action_rank).fillna(3)
         df_scan = df_scan.sort_values(by=["_r", "Score"], ascending=[True, False]).drop(columns=["_r"])
         st.session_state.scan_results = df_scan
+
+    if best_valid:
+        trigger_signal_popup(
+            best_valid["pair"],
+            best_valid["final_bias"],
+            best_valid["score"],
+            tf,
+            fmt_price(best_valid["pair"], best_valid["price"]),
+            sound_alert,
+        )
 
 # ---------- ALL (Scanner) Mode vs Manual Pair Mode ----------
 if mode == "ALL (Scanner)":
@@ -348,6 +429,8 @@ else:
     last_rsi = ev["rsi"]
     mtf_note = ev["mtf_note"]
     notes = ev["notes"]
+
+    trigger_signal_popup(mode, final_bias, score, tf, fmt_price(mode, last_price), sound_alert)
 
     # ---------- KPI Row ----------
     k1, k2, k3, k4 = st.columns(4)
