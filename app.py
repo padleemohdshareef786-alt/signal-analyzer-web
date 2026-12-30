@@ -63,6 +63,7 @@ PAIRS = {
     "EUR/JPY": "EURJPY=X",
     "GBP/JPY": "GBPJPY=X",
 }
+PAIR_OPTIONS = ["ALL (Scanner)"] + list(PAIRS.keys())
 
 LOG_FILE = "v2_trade_logs.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -73,6 +74,10 @@ if "queue" not in st.session_state:
     st.session_state.queue = []
 if "confirm_reset" not in st.session_state:
     st.session_state.confirm_reset = False
+if "scan_results" not in st.session_state:
+    st.session_state.scan_results = None
+if "selected_pair" not in st.session_state:
+    st.session_state.selected_pair = "EUR/USD"
 if "logs" not in st.session_state:
     if os.path.exists(LOG_FILE):
         try:
@@ -172,6 +177,44 @@ def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
         return "CALL", int(min(96, max(40, bull))), notes
     return "PUT", int(min(96, max(40, bear))), notes
 
+def evaluate_pair(p_name: str, tf_val: str, min_sc: int, use_mtf_flag: bool) -> dict | None:
+    ticker = PAIRS[p_name]
+    df = fetch_candles(ticker, tf_val)
+    if df.empty:
+        return None
+    raw_bias, score, notes = score_signal(df)
+    last_price = float(df["Close"].iloc[-1])
+    prev_price = float(df["Close"].iloc[-2]) if len(df) >= 2 else last_price
+    price_diff = last_price - prev_price
+    price_pct = (price_diff / prev_price * 100) if prev_price else 0.0
+    last_rsi = float(df["RSI"].iloc[-1])
+
+    mtf_note = "Off"
+    mtf_aligned = True
+    if use_mtf_flag and tf_val != "15m":
+        df_15 = fetch_candles(ticker, "15m")
+        if not df_15.empty:
+            bias_15, score_15, _ = score_signal(df_15)
+            mtf_note = f"{bias_15} ({score_15}%)"
+            if bias_15 != raw_bias:
+                mtf_aligned = False
+                notes.append(f"15m Opposite ({bias_15})")
+
+    final_bias = raw_bias if (score >= min_sc and mtf_aligned) else "WAIT"
+    return {
+        "pair": p_name,
+        "df": df,
+        "raw_bias": raw_bias,
+        "final_bias": final_bias,
+        "score": score,
+        "notes": notes,
+        "price": last_price,
+        "price_diff": price_diff,
+        "price_pct": price_pct,
+        "rsi": last_rsi,
+        "mtf_note": mtf_note,
+    }
+
 def save_logs():
     st.session_state.logs.to_csv(LOG_FILE, index=False)
 
@@ -180,12 +223,14 @@ def fmt_price(pair: str, val: float) -> str:
 
 # ---------- Header ----------
 st.markdown("## V2 Manual Trade Desk")
-st.caption("Fresh Start | 8 Real Non-OTC Pairs | Live Price & Up/Down Strip | MTF Trend Filter")
+st.caption("Manual + ALL Scanner | 8 Real Non-OTC Pairs | Live Price & Up/Down Strip | MTF Trend Filter")
 
 # ---------- Top Controls ----------
+default_mode_idx = 0 if st.session_state.selected_pair == "ALL (Scanner)" else PAIR_OPTIONS.index(st.session_state.selected_pair)
 c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
 with c1:
-    pair = st.selectbox("Pair (Non-OTC)", list(PAIRS.keys()), index=0)
+    mode = st.selectbox("Pair / Mode", PAIR_OPTIONS, index=default_mode_idx)
+    st.session_state.selected_pair = mode
 with c2:
     tf = st.selectbox("Timeframe", ["5m", "15m", "1m"], index=0)
 with c3:
@@ -196,6 +241,7 @@ with c5:
     st.write("")
     if st.button("Refresh", use_container_width=True):
         st.cache_data.clear()
+        st.session_state.scan_results = None
         st.rerun()
 
 # ---------- Live Up/Down Strip (All 8 Pairs) ----------
@@ -233,100 +279,139 @@ logs_df = st.session_state.logs
 if len(logs_df) >= 2 and list(logs_df["result"].tail(2)) == ["LOSS", "LOSS"]:
     st.error("🛑 **2 Consecutive LOSS!** Rule ke hisab se abhi session pause karke CSV backup download karo.")
 
-# ---------- Fetch Selected Pair & Evaluate ----------
-ticker = PAIRS[pair]
-df = fetch_candles(ticker, tf)
-
-if df.empty:
-    st.error("Feed load nahi hua. Thodi der baad Refresh dabao.")
-    st.stop()
-
-raw_bias, score, notes = score_signal(df)
-last_price = float(df["Close"].iloc[-1])
-prev_price = float(df["Close"].iloc[-2]) if len(df) >= 2 else last_price
-price_diff = last_price - prev_price
-price_pct = (price_diff / prev_price * 100) if prev_price else 0.0
-last_rsi = float(df["RSI"].iloc[-1])
-
-mtf_note = "Off"
-mtf_aligned = True
-if use_mtf and tf != "15m":
-    df_15 = fetch_candles(ticker, "15m")
-    if not df_15.empty:
-        bias_15, score_15, _ = score_signal(df_15)
-        mtf_note = f"{bias_15} ({score_15}%)"
-        if bias_15 != raw_bias:
-            mtf_aligned = False
-            notes.append(f"15m Opposite ({bias_15})")
-
-final_bias = raw_bias if (score >= min_score and mtf_aligned) else "WAIT"
-
 now_utc = datetime.now(timezone.utc)
 now_ist = now_utc.astimezone(IST)
 
-# ---------- KPI Row (Live Changing Price + Up/Down Delta) ----------
-k1, k2, k3, k4 = st.columns(4)
-card_cls = "call-card" if final_bias == "CALL" else "put-card" if final_bias == "PUT" else "wait-card"
-with k1:
-    st.markdown(
-        f'<div class="signal-card {card_cls}">{final_bias} ({score}%)<br>'
-        f'<span style="font-size:0.75rem;font-weight:500;">15m: {mtf_note}</span></div>',
-        unsafe_allow_html=True,
-    )
-with k2:
-    st.metric("Enter Time (IST)", now_ist.strftime("%I:%M:%S %p IST"))
-with k3:
-    st.metric(
-        "Live Price",
-        fmt_price(pair, last_price),
-        delta=f"{price_diff:+.5f} ({price_pct:+.2f}%)" if "JPY" not in pair else f"{price_diff:+.3f} ({price_pct:+.2f}%)",
-    )
-with k4:
-    st.metric("RSI (14)", f"{last_rsi:.2f}")
-
-if notes:
-    st.caption("Checks: " + " | ".join(notes))
-
-# ---------- Generate Trade Button ----------
-if st.button("GENERATE TRADE", type="primary", use_container_width=True):
-    if final_bias == "WAIT":
-        st.warning(f"Signal `WAIT ({score}%)` hai — Min Score `{min_score}` ya 15m alignment match nahi hua.")
-    else:
-        st.session_state.queue.append({
-            "time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
-            "pair": pair,
-            "tf": tf,
-            "bias": final_bias,
-            "score": score,
-            "price": round(last_price, 3 if "JPY" in pair else 5),
+# ---------- Scanner Helper ----------
+def run_all_scan():
+    rows = []
+    for p_name in PAIRS:
+        ev = evaluate_pair(p_name, tf, min_score, use_mtf)
+        if not ev:
+            continue
+        rows.append({
+            "Pair": p_name,
+            "Price": fmt_price(p_name, ev["price"]),
+            "Change %": f"{ev['price_pct']:+.2f}%",
+            f"{tf} Bias": ev["raw_bias"],
+            "Score": ev["score"],
+            "15m": ev["mtf_note"],
+            "Action": ev["final_bias"],
         })
-        st.success(f"Queued: **{pair}** | `{tf}` | **{final_bias}** ({score}%)")
+    if rows:
+        df_scan = pd.DataFrame(rows)
+        action_rank = {"CALL": 0, "PUT": 1, "WAIT": 2}
+        df_scan["_r"] = df_scan["Action"].map(action_rank).fillna(3)
+        df_scan = df_scan.sort_values(by=["_r", "Score"], ascending=[True, False]).drop(columns=["_r"])
+        st.session_state.scan_results = df_scan
 
-# ---------- Candlestick Chart ----------
-plot_df = df.tail(80)
-fig = go.Figure()
-fig.add_trace(go.Candlestick(
-    x=plot_df.index,
-    open=plot_df["Open"], high=plot_df["High"],
-    low=plot_df["Low"], close=plot_df["Close"],
-    name=pair,
-    increasing_line_color="#00e68a",
-    decreasing_line_color="#ff5c5c",
-))
-fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#38bdf8", width=1.4)))
-fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#f59e0b", width=1.4)))
-fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["EMA50"], mode="lines", name="EMA 50", line=dict(color="#c084fc", width=1.6)))
+# ---------- ALL (Scanner) Mode vs Manual Pair Mode ----------
+if mode == "ALL (Scanner)":
+    st.markdown("### All 8 Pairs Scanner")
+    sc1, sc2 = st.columns([2, 1])
+    with sc1:
+        if st.button("Scan All 8 Pairs Now", type="primary", use_container_width=True):
+            run_all_scan()
+    with sc2:
+        if st.button("Open Best Signal in Manual", use_container_width=True):
+            run_all_scan()
+            sr = st.session_state.scan_results
+            if sr is not None and not sr.empty:
+                valid = sr[sr["Action"].isin(["CALL", "PUT"])]
+                best_pair = valid.iloc[0]["Pair"] if not valid.empty else sr.iloc[0]["Pair"]
+                st.session_state.selected_pair = best_pair
+                st.rerun()
 
-fig.update_layout(
-    template="plotly_dark",
-    paper_bgcolor="#0e1117",
-    plot_bgcolor="#0e1117",
-    height=420,
-    margin=dict(l=10, r=10, t=25, b=10),
-    xaxis_rangeslider_visible=False,
-    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
-)
-st.plotly_chart(fig, use_container_width=True)
+    if st.session_state.scan_results is None:
+        run_all_scan()
+
+    if st.session_state.scan_results is not None and not st.session_state.scan_results.empty:
+        st.dataframe(st.session_state.scan_results, use_container_width=True, hide_index=True)
+
+        pick_cols = st.columns(4)
+        for i, p_name in enumerate(PAIRS.keys()):
+            if pick_cols[i % 4].button(f"Open {p_name}", key=f"open_{p_name}", use_container_width=True):
+                st.session_state.selected_pair = p_name
+                st.rerun()
+else:
+    ev = evaluate_pair(mode, tf, min_score, use_mtf)
+    if not ev:
+        st.error("Feed load nahi hua. Thodi der baad Refresh dabao.")
+        st.stop()
+
+    df = ev["df"]
+    final_bias = ev["final_bias"]
+    score = ev["score"]
+    last_price = ev["price"]
+    price_diff = ev["price_diff"]
+    price_pct = ev["price_pct"]
+    last_rsi = ev["rsi"]
+    mtf_note = ev["mtf_note"]
+    notes = ev["notes"]
+
+    # ---------- KPI Row ----------
+    k1, k2, k3, k4 = st.columns(4)
+    card_cls = "call-card" if final_bias == "CALL" else "put-card" if final_bias == "PUT" else "wait-card"
+    with k1:
+        st.markdown(
+            f'<div class="signal-card {card_cls}">{final_bias} ({score}%)<br>'
+            f'<span style="font-size:0.75rem;font-weight:500;">15m: {mtf_note}</span></div>',
+            unsafe_allow_html=True,
+        )
+    with k2:
+        st.metric("Enter Time (IST)", now_ist.strftime("%I:%M:%S %p IST"))
+    with k3:
+        st.metric(
+            "Live Price",
+            fmt_price(mode, last_price),
+            delta=f"{price_diff:+.5f} ({price_pct:+.2f}%)" if "JPY" not in mode else f"{price_diff:+.3f} ({price_pct:+.2f}%)",
+        )
+    with k4:
+        st.metric("RSI (14)", f"{last_rsi:.2f}")
+
+    if notes:
+        st.caption("Checks: " + " | ".join(notes))
+
+    # ---------- Generate Trade Button ----------
+    if st.button("GENERATE TRADE", type="primary", use_container_width=True):
+        if final_bias == "WAIT":
+            st.warning(f"Signal `WAIT ({score}%)` hai — Min Score `{min_score}` ya 15m alignment match nahi hua.")
+        else:
+            st.session_state.queue.append({
+                "time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
+                "pair": mode,
+                "tf": tf,
+                "bias": final_bias,
+                "score": score,
+                "price": round(last_price, 3 if "JPY" in mode else 5),
+            })
+            st.success(f"Queued: **{mode}** | `{tf}` | **{final_bias}** ({score}%)")
+
+    # ---------- Candlestick Chart ----------
+    plot_df = df.tail(80)
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(
+        x=plot_df.index,
+        open=plot_df["Open"], high=plot_df["High"],
+        low=plot_df["Low"], close=plot_df["Close"],
+        name=mode,
+        increasing_line_color="#00e68a",
+        decreasing_line_color="#ff5c5c",
+    ))
+    fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["EMA9"], mode="lines", name="EMA 9", line=dict(color="#38bdf8", width=1.4)))
+    fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["EMA21"], mode="lines", name="EMA 21", line=dict(color="#f59e0b", width=1.4)))
+    fig.add_trace(go.Scatter(x=plot_df.index, y=plot_df["EMA50"], mode="lines", name="EMA 50", line=dict(color="#c084fc", width=1.6)))
+
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#0e1117",
+        plot_bgcolor="#0e1117",
+        height=420,
+        margin=dict(l=10, r=10, t=25, b=10),
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    st.plotly_chart(fig, use_container_width=True)
 
 # ---------- Active Queue ----------
 if st.session_state.queue:
