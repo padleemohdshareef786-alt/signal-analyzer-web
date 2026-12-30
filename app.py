@@ -41,17 +41,6 @@ st.markdown("""
         font-size: 0.9rem;
         margin-bottom: 12px;
     }
-    .ticker-pill {
-        display: inline-block;
-        padding: 6px 10px;
-        margin: 0 6px 6px 0;
-        border-radius: 8px;
-        background: #161b22;
-        border: 1px solid #262d3a;
-        font-size: 0.82rem;
-    }
-    .up { color: #00e68a; font-weight: 700; }
-    .down { color: #ff6b6b; font-weight: 700; }
     div.stButton > button[kind="primary"] {
         background-color: #b91c1c;
         border-color: #ef4444;
@@ -73,7 +62,8 @@ PAIRS = {
     "EUR/JPY": "EURJPY=X",
     "GBP/JPY": "GBPJPY=X",
 }
-PAIR_OPTIONS = ["ALL (Scanner)"] + list(PAIRS.keys())
+PAIR_LIST = list(PAIRS.keys())
+MODE_OPTIONS = ["ALL (Scanner)"] + PAIR_LIST
 
 LOG_FILE = "v2_trade_logs.csv"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -86,8 +76,8 @@ if "confirm_reset" not in st.session_state:
     st.session_state.confirm_reset = False
 if "scan_results" not in st.session_state:
     st.session_state.scan_results = None
-if "selected_pair" not in st.session_state:
-    st.session_state.selected_pair = "EUR/USD"
+if "selected_mode" not in st.session_state or st.session_state.selected_mode not in MODE_OPTIONS:
+    st.session_state.selected_mode = "GBP/USD"
 if "last_alert_key" not in st.session_state:
     st.session_state.last_alert_key = ""
 if "active_popup_banner" not in st.session_state:
@@ -140,81 +130,97 @@ def fetch_candles(ticker: str, interval: str) -> pd.DataFrame:
     df = df[["Open", "High", "Low", "Close"]].dropna()
     return calc_indicators(df)
 
-def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str]]:
-    if len(df) < 55:
-        return "WAIT", 50, ["Insufficient candles"]
-    last = df.iloc[-1]
-    prev = df.iloc[-2]
+def score_signal(df: pd.DataFrame) -> tuple[str, int, list[str], bool]:
+    if len(df) < 60:
+        return "WAIT", 50, ["Insufficient candles"], False
+
+    # Use last CLOSED candle (iloc[-2]) vs prior (iloc[-3]) to avoid live wick flip
+    c = df.iloc[-2]
+    p = df.iloc[-3]
     notes = []
 
-    bull = 50
-    bear = 50
+    bull = 45
+    bear = 45
 
-    if last["EMA9"] > last["EMA21"] > last["EMA50"]:
-        bull += 18
+    ema_bull = c["EMA9"] > c["EMA21"] > c["EMA50"]
+    ema_bear = c["EMA9"] < c["EMA21"] < c["EMA50"]
+    if ema_bull:
+        bull += 20
         notes.append("EMA 9>21>50 Bullish")
-    elif last["EMA9"] < last["EMA21"] < last["EMA50"]:
-        bear += 18
+    elif ema_bear:
+        bear += 20
         notes.append("EMA 9<21<50 Bearish")
+    else:
+        notes.append("EMA Mixed")
 
-    if last["MACD_HIST"] > 0 and last["MACD_HIST"] > prev["MACD_HIST"]:
+    if c["MACD_HIST"] > 0 and c["MACD_HIST"] > p["MACD_HIST"]:
         bull += 14
         notes.append("MACD Expanding Up")
-    elif last["MACD_HIST"] < 0 and last["MACD_HIST"] < prev["MACD_HIST"]:
+    elif c["MACD_HIST"] < 0 and c["MACD_HIST"] < p["MACD_HIST"]:
         bear += 14
         notes.append("MACD Expanding Down")
 
-    rsi = float(last["RSI"])
-    if 52 <= rsi <= 68:
+    rsi = float(c["RSI"])
+    if 54 <= rsi <= 69:
         bull += 12
-    elif 32 <= rsi <= 48:
+    elif 31 <= rsi <= 46:
         bear += 12
-    elif rsi > 72:
-        bear += 6
-        notes.append("RSI Overbought")
-    elif rsi < 28:
-        bull += 6
-        notes.append("RSI Oversold")
 
-    body = abs(last["Close"] - last["Open"])
-    atr = float(last["ATR"]) if not np.isnan(last["ATR"]) else 0.0
-    if atr > 0 and body < atr * 0.20:
-        bull -= 10
-        bear -= 10
-        notes.append("Low Momentum / Doji")
-    elif last["Close"] > last["Open"]:
+    body = abs(c["Close"] - c["Open"])
+    atr = float(c["ATR"]) if not np.isnan(c["ATR"]) else 0.0
+    if atr > 0 and body < atr * 0.35:
+        bull -= 16
+        bear -= 16
+        notes.append("Weak Body / Doji")
+    elif c["Close"] > c["Open"]:
         bull += 6
     else:
         bear += 6
 
+    # Hard exhaustion guards
+    block_call = rsi > 70 or (not ema_bull and bull < bear)
+    block_put = rsi < 30 or (not ema_bear and bear < bull)
+
     if bull >= bear:
-        return "CALL", int(min(96, max(40, bull))), notes
-    return "PUT", int(min(96, max(40, bear))), notes
+        bias = "CALL"
+        score = int(min(96, max(40, bull)))
+        if rsi > 70:
+            notes.append("RSI Overbought Guard")
+        valid_dir = not block_call and ema_bull
+    else:
+        bias = "PUT"
+        score = int(min(96, max(40, bear)))
+        if rsi < 30:
+            notes.append("RSI Oversold Guard")
+        valid_dir = not block_put and ema_bear
+
+    return bias, score, notes, valid_dir
 
 def evaluate_pair(p_name: str, tf_val: str, min_sc: int, use_mtf_flag: bool) -> dict | None:
     ticker = PAIRS[p_name]
     df = fetch_candles(ticker, tf_val)
     if df.empty:
         return None
-    raw_bias, score, notes = score_signal(df)
+
+    raw_bias, score, notes, valid_dir = score_signal(df)
     last_price = float(df["Close"].iloc[-1])
     prev_price = float(df["Close"].iloc[-2]) if len(df) >= 2 else last_price
     price_diff = last_price - prev_price
     price_pct = (price_diff / prev_price * 100) if prev_price else 0.0
-    last_rsi = float(df["RSI"].iloc[-1])
+    last_rsi = float(df["RSI"].iloc[-2]) if len(df) >= 2 else float(df["RSI"].iloc[-1])
 
     mtf_note = "Off"
     mtf_aligned = True
     if use_mtf_flag and tf_val != "15m":
         df_15 = fetch_candles(ticker, "15m")
         if not df_15.empty:
-            bias_15, score_15, _ = score_signal(df_15)
+            bias_15, score_15, _, valid_15 = score_signal(df_15)
             mtf_note = f"{bias_15} ({score_15}%)"
-            if bias_15 != raw_bias:
+            if bias_15 != raw_bias or not valid_15:
                 mtf_aligned = False
-                notes.append(f"15m Opposite ({bias_15})")
+                notes.append(f"15m Mismatch ({bias_15})")
 
-    final_bias = raw_bias if (score >= min_sc and mtf_aligned) else "WAIT"
+    final_bias = raw_bias if (valid_dir and score >= min_sc and mtf_aligned) else "WAIT"
     return {
         "pair": p_name,
         "df": df,
@@ -275,14 +281,18 @@ def fmt_price(pair: str, val: float) -> str:
 
 # ---------- Header ----------
 st.markdown("## V2 Manual Trade Desk")
-st.caption("Manual + ALL Scanner | Toast Pop-up + Sound Beep | 8 Real Non-OTC Pairs | MTF Trend Filter")
+st.caption("ALL Scanner + Manual | 8 Clickable Live Rate Boxes | Strict Closed-Candle Filter | Toast + Beep")
 
 # ---------- Top Controls ----------
-default_mode_idx = 0 if st.session_state.selected_pair == "ALL (Scanner)" else PAIR_OPTIONS.index(st.session_state.selected_pair)
 c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
 with c1:
-    mode = st.selectbox("Pair / Mode", PAIR_OPTIONS, index=default_mode_idx)
-    st.session_state.selected_pair = mode
+    mode = st.selectbox(
+        "Pair / Mode",
+        MODE_OPTIONS,
+        index=MODE_OPTIONS.index(st.session_state.selected_mode),
+        key="mode_select",
+    )
+    st.session_state.selected_mode = mode
 with c2:
     tf = st.selectbox("Timeframe", ["5m", "15m", "1m"], index=0)
 with c3:
@@ -296,22 +306,25 @@ with c5:
         st.session_state.scan_results = None
         st.rerun()
 
-# ---------- Live Up/Down Strip (All 8 Pairs) ----------
-strip_items = []
-for p_name, p_ticker in PAIRS.items():
-    p_df = fetch_candles(p_ticker, tf)
+# ---------- 8 Clickable Live Rate Boxes ----------
+box_cols = st.columns(4)
+for i, p_name in enumerate(PAIR_LIST):
+    p_df = fetch_candles(PAIRS[p_name], tf)
     if not p_df.empty and len(p_df) >= 2:
         cur_p = float(p_df["Close"].iloc[-1])
         prev_p = float(p_df["Close"].iloc[-2])
         chg_pct = ((cur_p - prev_p) / prev_p) * 100 if prev_p else 0.0
         arrow = "▲" if chg_pct >= 0 else "▼"
-        cls = "up" if chg_pct >= 0 else "down"
-        strip_items.append(
-            f'<span class="ticker-pill"><b>{p_name}</b> {fmt_price(p_name, cur_p)} '
-            f'<span class="{cls}">{arrow} {chg_pct:+.2f}%</span></span>'
-        )
-if strip_items:
-    st.markdown("<div>" + "".join(strip_items) + "</div>", unsafe_allow_html=True)
+        active_mark = "● " if p_name == mode else ""
+        label = f"{active_mark}{p_name}  {fmt_price(p_name, cur_p)}  {arrow}{chg_pct:+.2f}%"
+    else:
+        active_mark = "● " if p_name == mode else ""
+        label = f"{active_mark}{p_name}  --"
+
+    with box_cols[i % 4]:
+        if st.button(label, key=f"box_{p_name}", use_container_width=True):
+            st.session_state.selected_mode = p_name
+            st.rerun()
 
 # ---------- Strategy Guards + Pop-up Sound Toggle ----------
 g1, g2, g3 = st.columns([1.2, 1.0, 2.2])
@@ -321,12 +334,12 @@ with g2:
     sound_alert = st.checkbox("Sound Beep", value=True)
 with g3:
     st.markdown(
-        '<div class="rule-box">📌 <b>Rules:</b> Non-OTC pair hi lo • 1 slot = 1 trade • '
-        '2 consecutive LOSS par stop • Max 4–6 trades/session.</div>',
+        '<div class="rule-box">📌 <b>Rules:</b> Non-OTC hi lo • Closed-candle + EMA + RSI guard • '
+        '1 slot = 1 trade • 2 consecutive LOSS par stop.</div>',
         unsafe_allow_html=True,
     )
 
-# Active Top Alert Banner (Step 1)
+# Active Top Alert Banner
 if st.session_state.active_popup_banner:
     b_info = st.session_state.active_popup_banner
     pb1, pb2 = st.columns([6, 1])
@@ -352,7 +365,7 @@ now_ist = now_utc.astimezone(IST)
 def run_all_scan():
     rows = []
     best_valid = None
-    for p_name in PAIRS:
+    for p_name in PAIR_LIST:
         ev = evaluate_pair(p_name, tf, min_score, use_mtf)
         if not ev:
             continue
@@ -400,7 +413,7 @@ if mode == "ALL (Scanner)":
             if sr is not None and not sr.empty:
                 valid = sr[sr["Action"].isin(["CALL", "PUT"])]
                 best_pair = valid.iloc[0]["Pair"] if not valid.empty else sr.iloc[0]["Pair"]
-                st.session_state.selected_pair = best_pair
+                st.session_state.selected_mode = best_pair
                 st.rerun()
 
     if st.session_state.scan_results is None:
@@ -408,12 +421,6 @@ if mode == "ALL (Scanner)":
 
     if st.session_state.scan_results is not None and not st.session_state.scan_results.empty:
         st.dataframe(st.session_state.scan_results, use_container_width=True, hide_index=True)
-
-        pick_cols = st.columns(4)
-        for i, p_name in enumerate(PAIRS.keys()):
-            if pick_cols[i % 4].button(f"Open {p_name}", key=f"open_{p_name}", use_container_width=True):
-                st.session_state.selected_pair = p_name
-                st.rerun()
 else:
     ev = evaluate_pair(mode, tf, min_score, use_mtf)
     if not ev:
@@ -450,7 +457,7 @@ else:
             delta=f"{price_diff:+.5f} ({price_pct:+.2f}%)" if "JPY" not in mode else f"{price_diff:+.3f} ({price_pct:+.2f}%)",
         )
     with k4:
-        st.metric("RSI (14)", f"{last_rsi:.2f}")
+        st.metric("RSI (14 - Closed)", f"{last_rsi:.2f}")
 
     if notes:
         st.caption("Checks: " + " | ".join(notes))
@@ -458,7 +465,7 @@ else:
     # ---------- Generate Trade Button ----------
     if st.button("GENERATE TRADE", type="primary", use_container_width=True):
         if final_bias == "WAIT":
-            st.warning(f"Signal `WAIT ({score}%)` hai — Min Score `{min_score}` ya 15m alignment match nahi hua.")
+            st.warning(f"Signal `WAIT ({score}%)` hai — Closed-candle EMA/RSI/Min Score `{min_score}` ya 15m match nahi hua.")
         else:
             st.session_state.queue.append({
                 "time_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S"),
